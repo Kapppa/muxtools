@@ -826,22 +826,26 @@ class SubFile(BaseSubFile):
         timesource: TimeSourceT = None,
         timescale: TimeScaleT = None,
         oob_mode: OutOfBoundsMode = OutOfBoundsMode.ERROR,
+        before: int | None = None,
+        after: int | None = None,
     ) -> Self:
         """
         Shifts all lines by any frame number.
 
-        :param frames:              Number of frames to shift by
+        :param frames:              Number of frames to shift by.
         :param timesource:          The source of timestamps/timecodes. For details check the docstring on the type.
         :param timescale:           Unit of time (in seconds) in terms of which frame timestamps are represented.\n
                                     For details check the docstring on the type.
         :param oob_mode:            What to do with lines that are out of bounds after shifting.
+        :param before:              Only shift timestamps before or equal to this frame number.
+        :param after:               Only timestamps after or equal to this frame number.
         """
         resolved_ts = resolve_timesource_and_scale(timesource, timescale, fetch_from_setup=True, caller=self)
 
         def shift_lines(lines: LINES):
             new_list = list[_Line]()
             for line in lines:
-                line_result = self._shift_line_by_frames(line, frames, resolved_ts, oob_mode)
+                line_result = self._shift_line_by_frames(line, frames, resolved_ts, oob_mode, before, after)
 
                 if line_result.was_out_of_bounds:
                     warn(f"Line is out of bounds: {line.start} - {line.end}:\n\t{line.text}", self)
@@ -915,15 +919,17 @@ class SubFile(BaseSubFile):
         def convert_tags(text: str) -> tuple[str, bool]:
             text = text.strip().replace("\n", "\\N")
             is_sign = False
-            if an8_all_caps and text.upper() == text and len(text) > 7:
-                text = R"{\an8}" + text
-                is_sign = True
             text = re.sub(r"[\<|{]i[\>|}]", R"{\\i1}", text)
             text = re.sub(r"[\<|{]\/i[\>|}]", R"{\\i}", text)
             text = re.sub(r"[\<|{]b[\>|}]", R"{\\b1}", text)
             text = re.sub(r"[\<|{]\/b[\>|}]", R"{\\b}", text)
             text = re.sub(r"[\<|{]u[\>|}]", R"{\\u1}", text)
             text = re.sub(r"[\<|{]\/u[\>|}]", R"{\\u}", text)
+            stripped_text = re.sub(r"\{.*?\}", "", text)
+            if stripped_text.upper() == stripped_text and len(text) > 7:
+                if an8_all_caps and r"\an" not in text.casefold():
+                    text = R"{\an8}" + text
+                is_sign = True
             return text, is_sign
 
         doc = create_document()
