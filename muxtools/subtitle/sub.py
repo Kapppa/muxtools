@@ -1,12 +1,11 @@
 from __future__ import annotations
 from ass import Document, Comment, Dialogue, Style, parse as parseDoc  # type: ignore[import-untyped]
 from collections.abc import Callable
-from typing import Any, cast, Sequence
+from typing import Any, cast, Self, Sequence
 from datetime import timedelta
 from fractions import Fraction
 from pathlib import Path
 from video_timestamps import TimeType
-from typing_extensions import Self
 import shutil
 import json
 import re
@@ -17,8 +16,8 @@ from .subutils import create_document, dummy_video, has_arch_resampler
 from ..utils.glob import GlobSearch
 from ..utils.download import get_executable
 from ..utils.types import FileMixin, PathLike, TrackType, TimeSourceT, TimeScaleT, TimeScale
-from ..utils.log import debug, error, info, warn, log_escape
-from ..utils.convert import resolve_timesource_and_scale
+from ..utils.log import debug, error, info, warn
+from ..utils.convert import resolve_timesource_and_scale, timedelta_to_frame
 from ..utils.env import get_temp_workdir, get_workdir, run_commandline
 from ..utils.files import ensure_path_exists, make_output, clean_temp_files, uniquify_path, ensure_path
 from ..utils.probe import ParsedFile
@@ -68,7 +67,8 @@ class SubFile(BaseSubFile):
                             If the GlobSearch returns multiple results or if a list was passed it will merge them.
 
     :param container_delay: Set a container delay used in the muxing process later.
-    :param source:          The file this sub originates from, will be set by the constructor.
+    :param source:          The original file this sub came from, like the mkv it was extracted from.
+                            Defaults to `file`, or the first file if several are merged.
     :param encoding:        Encoding used for reading and writing the subtitle files.
     """
 
@@ -106,7 +106,7 @@ class SubFile(BaseSubFile):
                         continue
                     main.styles.append(style)
 
-            source = file[0]
+            source = source or file[0]
             out = make_output(file[0], "ass", "merged")
             with open(out, "w", encoding=self.encoding) as writer:
                 main.dump_file(writer)
@@ -115,7 +115,7 @@ class SubFile(BaseSubFile):
             debug("Done")
         else:
             file = ensure_path_exists(file, self)
-            source = file
+            source = source or file
             if not os.path.samefile(file.parent, get_workdir()):
                 out = make_output(file, "ass", "vof")
                 with open(out, "w", encoding=self.encoding) as writer:
@@ -165,10 +165,15 @@ class SubFile(BaseSubFile):
         """
         doc = self._read_doc()
         used_styles = {line.style for line in doc.events if line.TYPE == "Dialogue"}
-        regex = re.compile(r"\{[^}]*\\r([^\\}]+)[^}]*\}")
+        # Only the last \r of an override block is used, since it resets the ones before it.
+        # Like libass, the name ends at a backslash or parenthesis and trailing spaces are ignored.
+        block_regex = re.compile(r"\{([^}]*)\}")
+        reset_regex = re.compile(r"\\[ \t]*r([^\\()]*)")
         for line in [line for line in doc.events if line.TYPE == "Dialogue"]:
-            for match in regex.finditer(line.text):
-                used_styles.add(match.group(1))
+            for block in block_regex.finditer(line.text):
+                resets = reset_regex.findall(block[1])
+                if resets and (name := resets[-1].rstrip(" \t")):
+                    used_styles.add(name)
         doc.styles = [style for style in doc.styles if style.name in used_styles]
         self._update_doc(doc)
         return self
@@ -216,7 +221,7 @@ class SubFile(BaseSubFile):
         - `abc{**def}` becomes `abc{*}def{*}` (Show Word)
         - `abc{*}def{*}` becomes `abc{**def}` (Hide Word)
 
-        Note: AB Swap and Hide Word will remove `{}` from the swapped text, to ensure the comment isn't broken.
+        Note: Without `inline_tag_markers`, AB Swap and Hide Word will remove anything in `{}` (tags and comments) from the text they hide, to ensure the comment isn't broken.
 
         You can also comment in or out entire lines by using the line marker in either the `effect` or `name` field.
         - A dialogue line with effect or name set to `***` will be commented.
@@ -224,6 +229,7 @@ class SubFile(BaseSubFile):
 
 
         `inline_tag_markers` can be used to swap ASS tags as well. Keep in mind that "\" and "/" will be swapped, so override tags aren't applied.
+        This also affects any of these characters that were in the text to begin with, e.g. `and/or` will turn into `and\or` once it's hidden and shown again.
 
         Assuming the markers are as default, except inline_tag_markers = `[]`:
         - `{*}{\i1}abc{*[/b1]def}` becomes `{*}{\b1}def{*[/i1]abc}` (AB Swap)
@@ -238,7 +244,7 @@ class SubFile(BaseSubFile):
                                         Should be one character. Default `*`
         :param line_marker:             Marker to use for full-line swaps. Default `***`
         :param inline_tag_markers:      Two characters that will be replaced with `{}` respectively in the inline swaps.
-                                        Defaults to `None`, which will just remove the `{}` from the swapped text.
+                                        Defaults to `None`, which will remove anything in `{}` from the hidden text.
         :param exact_names:             Match style names in full instead of substring matching as mentioned above. (still case-insensitive)
 
         :return:                        This SubTrack
@@ -258,67 +264,58 @@ class SubFile(BaseSubFile):
 
         marker = re.escape(inline_marker)
 
-        ab_swap_regex = re.compile(rf"{{{marker}}}(.*?){{{marker}([^}}]+)}}")
-        show_word_regex = re.compile(rf"{{{marker}{marker}([^}}]+)}}")
-        hide_word_regex = re.compile(rf"{{{marker}}}(.*?){{{marker} *}}")
+        # the text after a {*} can't run past the next {*, so a swap can never swallow the one after it
+        inner = rf"(?:(?!{{{marker}).)*?"
+        swap_regex = re.compile(
+            # Hide Word: This sentence is no longer{*} complete{*}
+            rf"{{{marker}}}(?P<hide>{inner}){{{marker} *}}"
+            # AB Swap: {*}This will be replaced{*With this}
+            rf"|{{{marker}}}(?P<a>{inner}){{{marker}(?!{marker})(?P<b>[^}}]+)}}"
+            # Show Word: This sentence is no longer{** incomplete}
+            rf"|{{{marker}{marker}(?P<show>[^}}]+)}}"
+        )
 
-        backslash = "\\"  # This is to ensure support for previous python versions that don't allow backslashes in f-strings.
+        def _hide(text: str) -> str:
+            if inline_tag_markers:
+                return text.replace("{", inline_tag_markers[0]).replace("}", inline_tag_markers[1]).replace("\\", "/")
+            # without tag markers nothing in {} can survive, and leaving it without its braces would apply tags inside the comment and show comments as text
+            return re.sub(r"{[^}]*}", "", text).replace("{", "").replace("}", "")
+
+        def _reveal(text: str) -> str:
+            if inline_tag_markers:
+                return text.replace(inline_tag_markers[0], "{").replace(inline_tag_markers[1], "}").replace("/", "\\")
+            return text
+
+        def _swap(match: re.Match[str]) -> str:
+            if match.group("hide") is not None:
+                return f"{{{inline_marker * 2}{_hide(match.group('hide'))}}}"
+            if match.group("a") is not None:
+                return f"{{{inline_marker}}}{_reveal(match.group('b'))}{{{inline_marker}{_hide(match.group('a'))}}}"
+            return f"{{{inline_marker}}}{_reveal(match.group('show'))}{{{inline_marker}}}"
 
         def _do_autoswap(lines: LINES):
+            from rich.markup import escape as log_escape
+
             for i, line in enumerate(lines):
                 if not allowed_styles or name_matches_style(str(line.style), allowed_styles, exact_names):
-                    to_swap: dict = {}
-                    # {*}This will be replaced{*With this}
-                    for match in re.finditer(ab_swap_regex, line.text):
-                        if inline_tag_markers:
-                            to_swap.update(
-                                {
-                                    f"{match.group(0)}": f"{{{inline_marker}}}{match.group(2).replace(inline_tag_markers[0], '{').replace(inline_tag_markers[1], '}').replace('/', backslash)}{{{inline_marker}{match.group(1).replace('{', inline_tag_markers[0]).replace('}', inline_tag_markers[1]).replace(backslash, '/')}}}"
-                                }
-                            )
-                        else:
-                            to_swap.update(
-                                {
-                                    f"{match.group(0)}": f"{{{inline_marker}}}{match.group(2)}{{{inline_marker}{match.group(1).replace('{', '').replace('}', '')}}}"
-                                }
-                            )
 
-                    # This sentence is no longer{** incomplete}
-                    for match in re.finditer(show_word_regex, line.text):
-                        if inline_tag_markers:
-                            to_swap.update(
-                                {
-                                    f"{match.group(0)}": f"{{{inline_marker}}}{match.group(1).replace(inline_tag_markers[0], '{').replace(inline_tag_markers[1], '}').replace('/', backslash)}{{{inline_marker}}}"
-                                }
-                            )
-                        else:
-                            to_swap.update({f"{match.group(0)}": f"{{{inline_marker}}}{match.group(1)}{{{inline_marker}}}"})
-
-                    # This sentence is no longer{*} complete{*}
-                    for match in re.finditer(hide_word_regex, line.text):
-                        if inline_tag_markers:
-                            to_swap.update(
-                                {
-                                    f"{match.group(0)}": f"{{{inline_marker * 2}{match.group(1).replace('{', inline_tag_markers[0]).replace('}', inline_tag_markers[1]).replace(backslash, '/')}}}"
-                                }
-                            )
-                        else:
-                            to_swap.update({f"{match.group(0)}": f"{{{inline_marker * 2}{match.group(1).replace('{', '').replace('}', '')}}}"})
-
-                    for key, val in to_swap.items():
+                    def _swap_and_log(match: re.Match[str]) -> str:
+                        swapped = _swap(match)
                         if print_swaps:
-                            info(f'autoswapper: Swapped "{log_escape(key)}" for "{log_escape(val)}" on line {i}', self)
-                        line.text = line.text.replace(key, val)
+                            info(f'autoswapper: Swapped "{log_escape(match.group(0))}" for "{log_escape(swapped)}" on line {i}', self)
+                        return swapped
+
+                    line.text = swap_regex.sub(_swap_and_log, line.text)
 
                     if line.effect.strip() == line_marker or line.name.strip() == line_marker:
                         if isinstance(line, Comment):
                             line.TYPE = "Dialogue"
                             if print_swaps:
-                                info(f'autoswapper: Uncommented Line {i} - "{log_escape(line.text)}"', self)
+                                info(f'autoswapper: Uncommented Line {i} - "{log_escape(cast(_Line, line).text)}"', self)
                         elif isinstance(line, Dialogue):
                             line.TYPE = "Comment"
                             if print_swaps:
-                                info(f'autoswapper: Commented Line {i} - "{log_escape(line.text)}"', self)
+                                info(f'autoswapper: Commented Line {i} - "{log_escape(cast(_Line, line).text)}"', self)
 
         self.manipulate_lines(_do_autoswap)
         return self
@@ -407,7 +404,7 @@ class SubFile(BaseSubFile):
 
                 if dialogue_styles:
                     for s in dialogue_styles:
-                        if s.casefold() in line.style.casefold():
+                        if name_matches(s, line.style):
                             line.style = default_style
 
         return self.manipulate_lines(_func).clean_styles()
@@ -470,6 +467,7 @@ class SubFile(BaseSubFile):
         :param shift_mode:      Choose what to shift by. Defaults to shifting by frames.
         :param oob_mode:        What to do with lines that are out of bounds after shifting.
         """
+        resolved_ts = None
         if sync is not None or sync2 is not None and shift_mode == ShiftMode.FRAME:
             resolved_ts = resolve_timesource_and_scale(timesource, timescale, fetch_from_setup=True, caller=self)
 
@@ -492,7 +490,8 @@ class SubFile(BaseSubFile):
                 field = line.name if use_actor_field else line.effect
                 if field.lower().strip() == sync.lower().strip() or line.text.lower().strip() == sync.lower().strip():
                     if shift_mode == ShiftMode.FRAME:
-                        target = resolved_ts.time_to_frame(int(line.start.total_seconds() * 1000), TimeType.START, 3)
+                        assert resolved_ts is not None
+                        target = timedelta_to_frame(resolved_ts, line.start, TimeType.START)
                     else:
                         target = line.start
 
@@ -517,7 +516,8 @@ class SubFile(BaseSubFile):
             field = line.name if use_actor_field else line.effect
             if field.lower().strip() == sync2.lower().strip() or line.text.lower().strip() == sync2.lower().strip():
                 if shift_mode == ShiftMode.FRAME:
-                    second_sync = resolved_ts.time_to_frame(int(line.start.total_seconds() * 1000), TimeType.START, 3)
+                    assert resolved_ts is not None
+                    second_sync = timedelta_to_frame(resolved_ts, line.start, TimeType.START)
                 else:
                     second_sync = line.start
                 mergedoc.events.remove(line)
@@ -529,7 +529,8 @@ class SubFile(BaseSubFile):
         if second_sync is None and target is not None:
             for line in filter(lambda event: event.TYPE != "Comment", sorted_lines):
                 if shift_mode == ShiftMode.FRAME:
-                    second_sync = resolved_ts.time_to_frame(int(line.start.total_seconds() * 1000), TimeType.START, 3)
+                    assert resolved_ts is not None
+                    second_sync = timedelta_to_frame(resolved_ts, line.start, TimeType.START)
                 else:
                     second_sync = line.start
                 break
@@ -544,6 +545,7 @@ class SubFile(BaseSubFile):
             if shift_mode == ShiftMode.FRAME:
                 assert isinstance(target, int)
                 assert isinstance(second_sync, int)
+                assert resolved_ts is not None
                 offset = target - second_sync
                 line_result = self._shift_line_by_frames(line, offset, resolved_ts, oob_mode)
             else:
@@ -580,53 +582,38 @@ class SubFile(BaseSubFile):
         use_ntfs_compliant_names: bool | None = None,
     ) -> list[FontFile]:
         """
-        Collects fonts for current subtitle.
-        Note that this places all fonts into the workdir for the episode/Setup and all fonts in it.
+        Collects the fonts used by this subtitle.
+        The fonts are copied into the workdir of the current Setup, and every font in the workdir is returned,
+        including any collected for other subtitles.
 
-        :param use_system_fonts:            Parses and checks against all installed fonts
-        :param search_current_dir:          Recursively checks the current work directory for fonts
-        :param additional_fonts:            Can be a directory or a path to a file directly (or a list of either)
-        :param collect_draw_fonts:          Whether or not to include fonts used for drawing (usually Arial)
+        If you're collecting fonts for multiple subtitles, use `muxtools.collect_fonts` with all of them instead.
+        It loads the font files only once rather than once per call, which is much faster.
+
+        :param use_system_fonts:            Search the fonts installed on the system.
+        :param search_current_dir:          Recursively search the current working directory for fonts.
+        :param additional_fonts:            Font files or directories to search, as a single path or a list.
+        :param collect_draw_fonts:          Include fonts used only for drawings (usually Arial).
                                             See https://github.com/libass/libass/issues/617 for details.
-        :param error_missing:               Raise an error instead of just warnings when a font is missing.\n
-                                            This is **deprecated** and will be removed at some point in the future.
-                                            Please use `error_on_danger` in the Setup.
-        :param use_ntfs_compliant_names:    Ensure that filenames will work on a NTFS (Windows) filesystem.
-                                            The `None` default means it'll use them but only if you're running the script on windows.
+        :param error_missing:               Raise an error instead of a warning when a font is missing.\n
+                                            This is **deprecated** and will be removed in the future.
+                                            Use `error_on_danger` in the Setup instead.
+        :param use_ntfs_compliant_names:    Ensure that filenames will work on NTFS (Windows) filesystems.
+                                            The default `None` only does this when running on Windows.
 
-        :return:                        A list of FontFile objects
+        :return:                            A list of FontFile objects
         """
 
         if not isinstance(additional_fonts, list):
             additional_fonts = [additional_fonts]
 
-        if search_current_dir:
-            additional_fonts.append(os.getcwd())
-
-        resolved_paths: list[Path] = []
-
-        for f in additional_fonts:
-            f = ensure_path_exists(f, self, True)
-            if f.is_dir():
-                resolved_paths.extend([file for file in f.rglob("*.[tT][tT][fF]")])
-                resolved_paths.extend([file for file in f.rglob("*.[oO][tT][fF]")])
-                resolved_paths.extend([file for file in f.rglob("*.[tT][tT][cC]")])
-                resolved_paths.extend([file for file in f.rglob("*.[oO][tT][cC]")])
-            else:
-                if f.suffix.lower() not in [".ttf", ".otf", ".ttc", ".otc"]:
-                    raise error(f"'{f.name}' is not a font!", self)
-                resolved_paths.append(f)
-        from .font import collect_fonts as collect
-
-        info(f"Collecting fonts for '{self.file.stem}'...", self)
+        from .font import _collect_fonts
 
         if error_missing:
-            warn("The 'error_missing' parameter is deprecated.\nPlease use the 'error_on_danger' variable on the Setup.", self, 1)
+            warn("The 'error_missing' parameter is deprecated.\nPlease use the 'error_on_danger' variable on the Setup.", self)
 
-        if use_ntfs_compliant_names is None:
-            use_ntfs_compliant_names = os.name == "nt"
-
-        return collect(self, use_system_fonts, resolved_paths, collect_draw_fonts, error_missing, use_ntfs_compliant_names)
+        return _collect_fonts(
+            [self], use_system_fonts, search_current_dir, additional_fonts, collect_draw_fonts, error_missing, use_ntfs_compliant_names
+        )
 
     def restyle(self, styles: Style | list[Style], clean_after: bool = True, delete_existing: bool = False, adjust_styles: bool = True) -> Self:
         """
@@ -651,7 +638,7 @@ class SubFile(BaseSubFile):
         if delete_existing:
             doc.styles = []
 
-        names = [style.name.casefold() for style in styles]
+        names = [cast(str, style.name).casefold() for style in styles]
         existing = [style for style in doc.styles if style.name.casefold() not in names]
         styles.extend(existing)
         doc.styles = styles
@@ -683,7 +670,7 @@ class SubFile(BaseSubFile):
                                 This requires arch.Resample.moon in either of your autoload folders.
                                 None means it will use it if it can find the script. True will try to force it.
         """
-        aegicli = get_executable("aegisub-cli", False)
+        aegicli = get_executable("aegisub-cli")
         video = dummy_video(1920, 1080) if not video else ensure_path_exists(video, self)
         doc = self._read_doc()
 
@@ -787,7 +774,7 @@ class SubFile(BaseSubFile):
         :param layer:       The layer you want. Defaults to 50 for additive and 99 otherwise.
         :param additive:    Add specified layer number instead of replacing the existing one.
         """
-        if not layer:
+        if layer is None:
             layer = 50 if additive else 99
 
         def _func(lines: LINES) -> None:
@@ -876,7 +863,7 @@ class SubFile(BaseSubFile):
         with open(new_path, "w", encoding=self.encoding) as writer:
             doc.dump_file(writer)
 
-        new = self.__class__(new_path, self.container_delay, self.source)
+        new = self.__class__(new_path, self.container_delay, self.source, self.tags.copy() if self.tags else None)
         new.encoding = self.encoding
         return new
 
@@ -912,7 +899,7 @@ class SubFile(BaseSubFile):
         def srt_timedelta(timestamp: str, time_type: TimeType) -> timedelta:
             args = timestamp.split(",")[0].split(":")
             parsed = timedelta(hours=int(args[0]), minutes=int(args[1]), seconds=int(args[2]), milliseconds=int(timestamp.split(",")[1]))
-            cope = resolved_ts.time_to_frame(int(parsed.total_seconds() * 1000), time_type, 3)
+            cope = timedelta_to_frame(resolved_ts, parsed, time_type)
             cope = resolved_ts.frame_to_time(cope, time_type, 3, True)
             return timedelta(milliseconds=cope)
 
@@ -942,7 +929,7 @@ class SubFile(BaseSubFile):
                 text, sign = convert_tags(match["text"])
                 doc.events.append(Dialogue(layer=99, start=start, end=end, text=text, style="Sign" if sign and style_all_caps else "Default"))
 
-        out = file.with_suffix(".ass")
+        out = make_output(file, "ass")
         with open(out, "w", encoding="utf_8_sig") as writer:
             doc.dump_file(writer)
         out = cls(file=out, container_delay=0, source=file)

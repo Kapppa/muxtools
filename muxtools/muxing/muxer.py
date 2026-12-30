@@ -2,7 +2,6 @@ from shlex import join as joincommand
 from shutil import rmtree
 from pathlib import Path
 import subprocess
-import wget  # type: ignore[import-untyped]
 import re
 import os
 
@@ -15,7 +14,7 @@ from ..subtitle.sub import FontFile
 from ..utils.glob import GlobSearch
 from ..misc.chapters import Chapters
 from .tracks import Attachment, _track
-from ..utils.download import get_executable
+from ..utils.download import download_file, get_executable
 from ..utils.log import debug, error, info, warn, danger
 from ..utils.env import get_setup_attr, get_setup_dir, get_workdir, run_commandline
 from ..utils.files import ensure_path, ensure_path_exists, get_crc32, clean_temp_files
@@ -66,7 +65,7 @@ def mux(
             continue
         elif isinstance(track, MuxingFile):
             if not isinstance(track, FontFile):
-                warn("It's strongly recommended to pass tracks to ensure naming and tagging instead of MuxingFiles directly!", "Mux", 1)
+                warn("It's strongly recommended to pass tracks to ensure naming and tagging instead of MuxingFiles directly!", "Mux")
             track = track.to_track()
             args.extend(track.mkvmerge_args())
             continue
@@ -105,9 +104,9 @@ def mux(
             if not tags:
                 debug("File does not contain writing library tags. Skipping the muxtools branding.", "Mux")
 
-            mkvpropedit = get_executable("mkvpropedit", False, False)
+            mkvpropedit = get_executable("mkvpropedit", can_error=False)
             if not mkvpropedit:
-                warn("Mkvpropedit could not be found!", "Mux", 0)
+                warn("Mkvpropedit could not be found!", "Mux")
 
             from muxtools import __version__
 
@@ -181,6 +180,7 @@ def output_names(
     filename = get_setup_attr("out_name", R"$show$ - $ep$ (premux)")
     title = get_setup_attr("mkv_title_naming", "")
 
+    epint = 0
     try:
         ep_temp = str(episode)
         if " " in ep_temp:
@@ -188,7 +188,7 @@ def output_names(
         epint = int(ep_temp)
     except:
         if tmdb and not tmdb.movie:
-            danger(f"{episode} is not a valid integer! TMDB will be skipped.", "Mux", 3)
+            danger(f"{episode} is not a valid integer! TMDB will be skipped.", "Mux")
             tmdb = None
             filename = clean_name(re.sub(re.escape(R"$title$"), "", filename))
             title = clean_name(re.sub(re.escape(R"$title$"), "", title))
@@ -204,8 +204,8 @@ def output_names(
         if not tmdb.movie and epmeta:
             if tmdb.write_cover and epmeta.thumb_url:
                 cover = Path(get_workdir(), f"cover_land{Path(epmeta.thumb_url).suffix}")
-                if wget.download(epmeta.thumb_url, str(cover), None):
-                    tracks.append(Attachment(cover, "image/jpeg" if cover.suffix.lower() == ".jpg" else "image/png"))
+                download_file(epmeta.thumb_url, cover)
+                tracks.append(Attachment(cover, "image/jpeg" if cover.suffix.lower() == ".jpg" else "image/png"))
 
             filename = re.sub(re.escape(R"$title$"), epmeta.title, filename)
             title = re.sub(re.escape(R"$title$"), epmeta.title, title)
@@ -247,6 +247,6 @@ def check_mkvmerge_version():
         if match:
             version = match.group("version")
             if version and float(version) < 77:
-                danger("Please update your mkvtoolnix/mkvmerge for optimal behavior.", sleep=10)
+                danger("Please update your mkvtoolnix/mkvmerge for optimal behavior.")
     except:
         pass

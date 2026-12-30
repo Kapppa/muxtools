@@ -1,7 +1,9 @@
+from __future__ import annotations
 import re
 from enum import Enum
 from typing import Any, Optional
-from typed_ffmpeg.ffprobe.schema import streamType
+
+from .ffprobe import ProbeStream
 
 __all__ = ["AudioFormat"]
 
@@ -28,7 +30,7 @@ class AudioFormat(Enum):
         self.profile = profile
 
     @staticmethod
-    def from_track(track: streamType) -> Optional["AudioFormat"]:
+    def from_track(track: ProbeStream) -> Optional["AudioFormat"]:
         matched_by_profile: AudioFormat | None = None
         for form in AudioFormat:
             if not form.profile:
@@ -58,7 +60,7 @@ class AudioFormat(Enum):
         return False
 
     def __eq__(self, value: Any) -> bool:
-        if isinstance(value, streamType):
+        if isinstance(value, ProbeStream):
             profile_matches = bool(value.profile and self.profile and self.profile.casefold() == value.profile.casefold())
             if self.profile and not profile_matches:
                 return False
@@ -86,7 +88,7 @@ class AudioFormat(Enum):
     """[Dolby Digital Plus](https://en.wikipedia.org/wiki/Dolby_Digital_Plus) with [Atmos](https://en.wikipedia.org/wiki/Dolby_Atmos) metadata."""
     AAC = "AAC", "aac", "AAC (Advanced Audio Coding)", True
     """[Advanced Audio Coding](https://en.wikipedia.org/wiki/Advanced_Audio_Coding)"""
-    AAC_XHE = "xHE-AAC", "aac", "AAC (Advanced Audio Coding)", True, None, "xHE-AAC"
+    AAC_XHE = "xHE-AAC", "aac", "AAC (Advanced Audio Coding)", True, "m4a", "xHE-AAC"
     """
     A profile of AAC also sometimes known as [USAC](https://en.wikipedia.org/wiki/Unified_Speech_and_Audio_Coding).\n
     Compat for this is still not a given outside of mobile devices so transcoding may be recommended.

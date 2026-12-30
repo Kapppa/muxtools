@@ -1,19 +1,24 @@
-import os
 import re
-import subprocess
-from typing import Any
+from shlex import split as splitcommand
+from typing import Annotated, Any
 from collections.abc import Sequence
-from dataclasses import dataclass
 from abc import ABC, abstractmethod
+from pydantic import ConfigDict, Field, field_validator
+from pydantic.dataclasses import dataclass
 
+from ._dehum import _FLANK_OUTER_HZ, _TARGET_NYQUIST_MARGIN_HZ, DetectedTone, build_dehum_filter, detect_tones
 from ..utils.log import error, debug
 from ..utils.types import DitherType
 from ..muxing.muxfiles import AudioFile
 from ..utils.download import get_executable
+from ..utils.env import communicate_stdout
 from ..utils.files import ensure_path_exists
 from ..utils.probe import TrackInfo
 
-__all__ = ["Resample", "Loudnorm", "Downmix", "Pan", "CustomPreprocessor"]
+__all__ = ["Resample", "Loudnorm", "Downmix", "Pan", "Dehum", "CustomPreprocessor"]
+
+_PositiveFloat = Annotated[float, Field(gt=0, strict=True)]
+_PositiveInt = Annotated[int, Field(ge=1, strict=True)]
 
 
 class Preprocessor(ABC):
@@ -68,21 +73,16 @@ class Resample(Preprocessor):
                 ),
                 caller,
             )
-        return (
-            []
-            if not self.depth
-            else ["-sample_fmt", f"s{self.depth}"]
-            + [
-                "-ar",
-                str(self.sample_rate),
-                "-resampler",
-                "soxr",
-                "-precision",
-                "24",
-                "-dither_method",
-                self.dither.name.lower(),
-            ]
-        )
+        return ([] if not self.depth else ["-sample_fmt", f"s{self.depth}"]) + [
+            "-ar",
+            str(self.sample_rate),
+            "-resampler",
+            "soxr",
+            "-precision",
+            "24",
+            "-dither_method",
+            self.dither.name.lower(),
+        ]
 
 
 class classproperty(object):
@@ -176,7 +176,6 @@ class Loudnorm(Preprocessor):
     def analyze(self, file: AudioFile):
         debug("Analyzing file loudness...", self)
         ffmpeg = get_executable("ffmpeg")
-        out_var = "NUL" if os.name == "nt" else "/dev/null"
         args = [
             ffmpeg,
             "-y",
@@ -186,13 +185,14 @@ class Loudnorm(Preprocessor):
             "-map",
             "0:a:0",
             "-filter:a",
-            "loudnorm=print_format=json",
+            f"loudnorm=I={self.i}:LRA={self.lra}:TP={self.tp}:print_format=json",
             "-f",
             "null",
-            out_var,
+            "-",
         ]
-        out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="ignore")
-        output = (out.stderr or "") + (out.stdout or "")
+        rc, output = communicate_stdout(args)
+        if rc != 0:
+            raise error("Could not properly measure the input file!", self)
         output = output.replace("\n", "").replace("\r", "")
         i_match = re.findall(r"input_i.+?(-?\d+(?:\.\d+)?)", output, re.I)
         tp_match = re.findall(r"input_tp.+?(-?\d+(?:\.\d+)?)", output, re.I)
@@ -222,6 +222,115 @@ class Loudnorm(Preprocessor):
         )
 
 
+@dataclass(config=ConfigDict(allow_inf_nan=False))
+class Dehum(Preprocessor):
+    """
+    Remove persistent narrowband tonal interference (such as CRT flyback hum).
+
+    By default (`adaptive=True`), the audio is analyzed first—even when manual `frequencies`
+    are provided—so notches are only enabled on time ranges where each tone is actually present.
+    Set `adaptive=False` to apply notches continuously across the entire track (which also skips
+    FFT analysis when manual `frequencies` are supplied).
+
+    :param frequencies:     Frequencies to remove in Hz (or presets `Dehum.NTSC`, `Dehum.PAL`, `Dehum.CRT`).
+                            Automatically detected within `frequency_range` if `None`.
+    :param bandwidth:       Nominal attenuation bandwidth in Hz.
+    :param frequency_range: Frequency range `(low, high)` in Hz for automatic detection.
+    :param threshold:       Minimum peak prominence in dB above the local spectral floor.
+    :param min_duration:    Minimum total active persistence in seconds for a tone to be filtered.
+    :param adaptive:        Restrict filtering to affected sections via FFmpeg `enable` expressions.
+                            When `False`, detected or manual frequencies are filtered continuously.
+    :param max_tones:       Maximum number of automatically detected tones to remove.
+    """
+
+    frequencies: _PositiveFloat | Sequence[_PositiveFloat] | None = None
+    bandwidth: _PositiveFloat = 50.0
+    frequency_range: tuple[_PositiveFloat, _PositiveFloat] = (12000.0, 20000.0)
+    threshold: _PositiveFloat = 15.0
+    min_duration: _PositiveFloat = 10.0
+    adaptive: bool = True
+    max_tones: _PositiveInt = 3
+
+    _sample_rate: int = Field(default=48000, init=False, repr=False)
+    _filter_sample_rate: int | None = Field(default=None, init=False, repr=False)
+    _detected: list[DetectedTone] | None = Field(default=None, init=False, repr=False)
+
+    @field_validator("frequency_range")
+    @classmethod
+    def _validate_range(cls, v: tuple[float, float]) -> tuple[float, float]:
+        if v[1] <= v[0]:
+            raise ValueError("frequency_range must be a valid (low, high) pair with 0 < low < high")
+        return v
+
+    def _target_frequencies(self) -> list[float] | None:
+        if self.frequencies is None:
+            return None
+        return [float(self.frequencies)] if isinstance(self.frequencies, (int, float)) else [float(f) for f in self.frequencies]
+
+    @classproperty
+    def NTSC(self) -> float:
+        return 15734.26
+
+    @classproperty
+    def PAL(self) -> float:
+        return 15625.0
+
+    @classproperty
+    def CRT(self) -> tuple[float, float]:
+        return (15625.0, 15734.26)
+
+    def can_run(self, track: TrackInfo, preprocessors: Sequence[Any]) -> bool:
+        sr = track.raw_ffprobe.sample_rate or 48000
+        nyquist = sr / 2.0
+        # Loudnorm upsamples the filtergraph to 192 kHz, so warping must match the active filtergraph rate.
+        self._filter_sample_rate = None
+        for pre in preprocessors:
+            if pre is self:
+                break
+            if isinstance(pre, Loudnorm):
+                self._filter_sample_rate = 192000
+                break
+        if (targets := self._target_frequencies()) is not None:
+            margin = _TARGET_NYQUIST_MARGIN_HZ if self.adaptive else 0.0
+            ok = any(0.0 < f < nyquist - margin for f in targets)
+        else:
+            ok = self.frequency_range[0] < nyquist - _FLANK_OUTER_HZ
+        if not ok:
+            self._detected = None
+        return ok
+
+    def analyze(self, file: AudioFile) -> None:
+        self._detected = None
+        track_info = file.get_trackinfo()
+        self._sample_rate = track_info.raw_ffprobe.sample_rate or 48000
+        targets = self._target_frequencies()
+        if targets is not None and not self.adaptive:
+            return
+        debug("Analyzing audio for tonal interference...", self)
+        self._detected = detect_tones(
+            file,
+            track_info,
+            frequency_range=self.frequency_range,
+            target_frequencies=targets,
+            threshold=self.threshold,
+            min_duration=self.min_duration,
+            bandwidth=self.bandwidth,
+            max_tones=self.max_tones,
+            caller=self,
+        )
+
+    def get_filter(self, caller: Any = None) -> str | None:
+        targets = self._target_frequencies()
+        items: Sequence[DetectedTone | float] | None = targets if (targets is not None and not self.adaptive) else self._detected
+        if not items:
+            return None
+        sr = self._filter_sample_rate or self._sample_rate
+        filt = build_dehum_filter(items, bandwidth=self.bandwidth, sample_rate=sr, adaptive=self.adaptive)
+        if filt and caller:
+            debug("Applying dehum filter...", caller)
+        return filt
+
+
 @dataclass
 class CustomPreprocessor(Preprocessor):
     """
@@ -242,6 +351,6 @@ class CustomPreprocessor(Preprocessor):
         return self.filt
 
     def get_args(self, caller: Any = None) -> Sequence[str]:
-        if isinstance(self.args, str) and not isinstance(self.args, Sequence):
-            self.args = [self.args]
+        if isinstance(self.args, str):
+            return splitcommand(self.args)
         return list(self.args) if self.args else []

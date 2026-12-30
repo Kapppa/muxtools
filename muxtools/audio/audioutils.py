@@ -5,6 +5,7 @@ from datetime import timedelta
 from typing import Any, Literal, overload
 from collections.abc import Sequence
 
+from ._ffmpeg import pcm_codec_for_depth
 from .preprocess import Preprocessor, Resample
 from ..utils.files import make_output, ensure_path_exists
 from ..muxing.muxfiles import AudioFile
@@ -59,7 +60,7 @@ def ensure_valid_in(
     if fileIn.has_multiple_tracks(caller):
         msg = f"'{fileIn.file.name}' is a container with multiple tracks.\n"
         msg += f"The first audio track will be {'piped' if supports_pipe else 'extracted'} using default ffmpeg."
-        warn(msg, caller, 5)
+        warn(msg, caller)
     trackinfo = fileIn.get_trackinfo()
     container = fileIn.get_containerinfo()
     preprocess = sanitize_pre(preprocess)
@@ -67,18 +68,22 @@ def ensure_valid_in(
     form = trackinfo.get_audio_format()
     if form:
         if form.is_lossy:
-            danger(f"It's strongly recommended to not reencode lossy audio! ({trackinfo.codec_name})", caller, 5)
+            danger(f"It's strongly recommended to not reencode lossy audio! ({trackinfo.codec_name})", caller)
         elif form.should_not_transcode():
-            warn("Encoding tracks with special DTS Features or Atmos is very much discouraged.", caller, 5)
+            warn("Encoding tracks with special DTS Features or Atmos is very much discouraged.", caller)
 
     wont_process = not any([p.can_run(trackinfo, preprocess) for p in preprocess])
 
     if (form == AudioFormat.PCM and container.format_name.lower() == "wav") and wont_process:
         return fileIn
+    if (
+        (valid_type == ValidInputType.FLAC or valid_type.allows_flac())
+        and (form == AudioFormat.FLAC and container.format_name.lower() == "flac")
+        and wont_process
+    ):
+        return fileIn
     if valid_type.allows_flac():
         valid_type = valid_type.remove_flac()
-        if (form == AudioFormat.FLAC and container.format_name.lower() == "flac") and wont_process:
-            return fileIn
 
     if valid_type == ValidInputType.FLAC:
         from .encoders import FF_FLAC
@@ -111,45 +116,97 @@ def get_preprocess_args(
     return args
 
 
+@overload
 def get_pcm(
     fileIn: AudioFile,
-    track_info: TrackInfo,
+    track_info: TrackInfo | None = None,
+    supports_pipe: Literal[True] = ...,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> subprocess.Popen[bytes]: ...
+
+
+@overload
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
+    supports_pipe: Literal[False] = ...,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile: ...
+
+
+@overload
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
     supports_pipe: bool = True,
     preprocess: Sequence[Preprocessor] | None = None,
     valid_type: ValidInputType = ValidInputType.RF64,
     caller: Any = None,
-) -> AudioFile | subprocess.Popen:
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile | subprocess.Popen[bytes]: ...
+
+
+def get_pcm(
+    fileIn: AudioFile,
+    track_info: TrackInfo | None = None,
+    supports_pipe: bool = True,
+    preprocess: Sequence[Preprocessor] | None = None,
+    valid_type: ValidInputType = ValidInputType.RF64,
+    caller: Any = None,
+    *,
+    pcm_codec: str | None = None,
+    output_format: str | None = None,
+    sample_rate: int | None = None,
+) -> AudioFile | subprocess.Popen[bytes]:
     ffmpeg = get_executable("ffmpeg")
-    args = [ffmpeg, "-i", str(fileIn.file), "-map", "0:a:0"]
-    codec = "pcm_s16le" if (track_info.bit_depth or 16) == 16 else "pcm_s24le"
-    filters = list[str]()
+    track_info = track_info or fileIn.get_trackinfo()
     preprocess = sanitize_pre(preprocess)
-    for pre in preprocess:
-        can_run = pre.can_run(track_info, preprocess)
-        if can_run:
-            pre.analyze(fileIn)
-            args.extend(pre.get_args(caller=caller))
-            filt = pre.get_filter(caller=caller)
-            if filt:
-                filters.append(filt)
-        if isinstance(pre, Resample):
-            codec = "pcm_s16le" if can_run and (pre.depth or (track_info.bit_depth or 16)) == 16 else "pcm_s24le"
-    if filters:
-        args.extend(["-filter:a", ",".join(filters)])
-    args.extend(["-c:a", codec])
-    if valid_type == ValidInputType.RF64:
-        args.extend(["-rf64", "auto"])
-        output = make_output(fileIn.file, "wav", "ffmpeg", temp=True)
+    args = [ffmpeg, "-y", "-i", str(fileIn.file), "-map", "0:a:0"]
+    args.extend(get_preprocess_args(fileIn, preprocess, track_info, caller))
+    if sample_rate:
+        args.extend(["-ar", str(sample_rate), "-resampler", "soxr", "-precision", "24"])
+    if pcm_codec:
+        args.extend(["-c:a", pcm_codec])
     else:
-        output = make_output(fileIn.file, "w64", "ffmpeg", temp=True)
+        target_depth = track_info.bit_depth or 16
+        for pre in preprocess:
+            if isinstance(pre, Resample) and pre.can_run(track_info, preprocess) and pre.depth:
+                target_depth = pre.depth
+        args.extend(["-c:a", pcm_codec_for_depth(target_depth)])
+    if output_format:
+        fmt = output_format
+    elif valid_type == ValidInputType.RF64:
+        args.extend(["-rf64", "auto"])
+        fmt = "wav"
+    else:
+        fmt = "w64"
 
     if supports_pipe:
-        debug("Piping audio to ensure valid input using ffmpeg...", caller)
-        args.extend(["-f", "wav" if valid_type == ValidInputType.RF64 else "w64", "-"])
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=False)
-        return p
+        if not output_format:
+            debug("Piping audio to ensure valid input using ffmpeg...", caller)
+        args[1:1] = ["-hide_banner", "-nostats", "-loglevel", "error"]
+        args.extend(["-f", fmt, "-"])
+        return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
     else:
         debug("Preparing audio to ensure valid input using ffmpeg...", caller)
+        output = make_output(fileIn.file, fmt, "ffmpeg", temp=True)
+        if output_format:
+            args.extend(["-f", fmt])
         args.append(str(output))
         if not run_cmd_pb(args, pbc=ProgressBarConfig("Preparing...", duration_from_file(fileIn))):
             return AudioFile(output, fileIn.container_delay, fileIn.source)
@@ -178,24 +235,30 @@ def sanitize_trims(
         if trim[-1] == 0:
             raise error("Slices cannot end with 0, if attempting to use an empty slice, use `None`", caller)
 
-        if trim[0] and trim[0] < 0 and not allow_negative_start and index == 0:
+        start, end = trim
+        if start and start < 0 and not allow_negative_start and index == 0:
             raise error("The first part of a trim cannot be negative.", caller)
 
-        has_negative = (trim[1] is not None and trim[1] < 0) or (trim[0] is not None and trim[0] < 0)
-        if not uses_frames and has_negative and index != 0:
-            raise error("If you use milliseconds to trim you cannot use negative values.")
+        is_prepend_start = allow_negative_start and index == 0 and start is not None and start < 0
+        needs_total_frames = (end is not None and end < 0) or (start is not None and start < 0 and not is_prepend_start)
 
-        if not total_frames and has_negative:
-            raise error("If you want to use negative trims you gotta pass a total frame number.")
+        if needs_total_frames:
+            if not uses_frames:
+                raise error("If you use milliseconds to trim you cannot use negative values.", caller)
+            if not total_frames:
+                raise error("If you want to use negative trims you gotta pass a total frame number.", caller)
 
-        if trim[1] is not None and trim[1] < 0:
-            trim = (trim[0], total_frames + trim[1])
-            trims[index] = trim
+        if end is not None and end < 0:
+            end = total_frames + end
+            if end <= 0:
+                raise error(f"The trim {trim} resolves to a non-positive end frame ({end}).", caller)
+            trims[index] = (start, end)
 
-        if trim[0] is not None and trim[0] < 0:
-            if allow_negative_start and index == 0:
-                continue
-            trims[index] = (total_frames + trim[0], trim[1])
+        if start is not None and start < 0 and not is_prepend_start:
+            start = total_frames + start
+            if start < 0:
+                raise error(f"The trim {trim} resolves to a negative start frame ({start}).", caller)
+            trims[index] = (start, end)
 
     return trims
 

@@ -9,6 +9,7 @@ from copy import deepcopy
 from video_timestamps import ABCTimestamps, TimeType
 
 from ..utils.log import error, warn, danger
+from ..utils.convert import timedelta_to_frame
 from ..utils.types import PathLike
 from ..muxing.muxfiles import MuxingFile
 from ..utils.files import GlobSearch, ensure_path
@@ -102,7 +103,7 @@ class ASSHeader(IntEnum):
             if not isinstance(value, bool) and str(value).lower() not in ["yes", "no"]:
                 raise error(f"The valid values for {self.name} are 'yes', 'no' or a boolean with the same meaning.", caller)
             if str(value).lower() == "no" or value is False:
-                warn(f"There's practically no good reason for {self.name} to be 'no'. Carry on if you are sure.", caller, 1)
+                warn(f"There's practically no good reason for {self.name} to be 'no'. Carry on if you are sure.", caller)
             if isinstance(value, bool):
                 return "yes" if value else "no"
             return str(value).lower()
@@ -119,7 +120,7 @@ class ASSHeader(IntEnum):
                     contains_known = True
             if not contains_known:
                 joined = ", ".join(known_matrices)
-                warn(f"{self.name} doesn't contain a known valid matrix! ({joined})", caller, 1)
+                warn(f"{self.name} doesn't contain a known valid matrix! ({joined})", caller)
 
         return value
 
@@ -251,10 +252,12 @@ class BaseSubFile(ABC, MuxingFile):
         after: int | None = None,
     ) -> ShiftResult:
         outofbounds = False
-        start_frame = timestamps.time_to_frame(int(line.start.total_seconds() * 1000), TimeType.START, 3)
+        start_frame = timedelta_to_frame(timestamps, line.start, TimeType.START)
 
-        end_ms = int(line.end.total_seconds() * 1000)
-        if end_ms <= timestamps.first_timestamps:
+        # Whole milliseconds without going through a float, see timedelta_to_frame
+        end_ms = line.end // timedelta(milliseconds=1)
+        zero_length = end_ms <= timestamps.frame_to_time(0, TimeType.EXACT, 3)
+        if zero_length:
             end_frame = start_frame
         else:
             end_frame = timestamps.time_to_frame(end_ms, TimeType.END, 3)
@@ -277,16 +280,18 @@ class BaseSubFile(ABC, MuxingFile):
                     new_start_frame = 0
                     if new_end_frame < 0:
                         new_end_frame = 0
+                        zero_length = True
                 case _:
                     new_start_frame = 0
                     new_end_frame = 0
+                    zero_length = True
 
         start = timestamps.frame_to_time(new_start_frame, TimeType.START, 2, True)
 
-        if new_end_frame > 0:
-            end = timestamps.frame_to_time(new_end_frame, TimeType.END, 2, True)
-        else:
+        if zero_length:
             end = timestamps.frame_to_time(new_end_frame, TimeType.START, 2, True)
+        else:
+            end = timestamps.frame_to_time(new_end_frame, TimeType.END, 2, True)
 
         new_line = deepcopy(line)
         new_line.start = timedelta(milliseconds=start * 10)
@@ -307,8 +312,9 @@ class BaseSubFile(ABC, MuxingFile):
                 corr = ASSHeader(int(corr[0].value))
                 value = corr.validate_input(value, "SubFile.set_header")
                 if value is None and corr.name != "YCbCr_Matrix":
-                    section.pop(corr.name)
-                section.update({corr.name.replace("_", " "): str(value)})
+                    section.pop(corr.name, None)
+                else:
+                    section.update({corr.name.replace("_", " "): str(value)})
             else:
                 if value is None:
                     section.pop(header, None)

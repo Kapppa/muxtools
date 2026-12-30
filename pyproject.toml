@@ -5,28 +5,32 @@ dynamic = ["version"]
 description = "A library for various muxing and automation tools for anything and everything fansubbing related"
 authors = [{ name = "Vodes", email = "vodes.imp@gmail.com" }]
 dependencies = [
-    "requests>=2.31.0",
+    "cyclopts>=3.0",
+    "questionary>=2.0",
+    "tomlkit>=0.13",
+    "platformdirs>=4.0",
+    "py-cpuinfo2>=10,<11",
+    "niquests>=3.21.1",
     "fontcollector>=4.0.0",
     "langcodes>=3.5.0",
     "language_data>=1.0.1",
     "ass>=1.0.2",
-    "wget>=3.2",
     "rich>=13.1.0",
     "pyparsebluray>=0.1.4",
     "pydantic>=2.5.0",
     "psutil>=5.6.4",
-    "videotimestamps>=1.0.0",
-    "typed-ffmpeg-compatible~=3.7.1",
+    "videotimestamps>=1.2.0",
     "mkvinfo~=0.0.3",
-    "typing-extensions>=4.12.0",
     "fonttools>=4.55.0",
-    "ass-tag-analyzer>=0.0.4"
+    "ass-tag-analyzer>=0.0.4",
+    "numpy>=2.0",
+    "backports-zstd>=1.6.0 ; python_version<'3.14'",
 ]
 classifiers = [
     "Natural Language :: English",
     "Intended Audience :: Developers",
     "Intended Audience :: End Users/Desktop",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.12",
     "Operating System :: OS Independent",
     "Typing :: Typed",
     "Topic :: Multimedia :: Sound/Audio",
@@ -35,7 +39,7 @@ classifiers = [
     "Topic :: Multimedia :: Video :: Conversion",
     "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 readme = "README.md"
 license = "MPL-2.0"
 
@@ -45,15 +49,13 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.3.4, <9.0.0",
+    "pytest~=9.1.1",
     "ruff>=0.6.5",
     "scipy-stubs>=1.15.2.1",
     "types-psutil>=7.0.0.20250218",
-    "types-requests>=2.31.0.20240406",
     "py7zr>=0.20.5",
-    "sox>=1.5.0",
-    "mypy==1.17.1",
-    "ty==0.0.1a19",
+    "pyrefly>=1.3.2",
+    "rust-just>=1.58.0",
 ]
 
 [project.urls]
@@ -61,6 +63,7 @@ dev = [
 
 [project.scripts]
 muxtools = "muxtools:entry_point"
+mt = "muxtools:entry_point"
 
 [tool.hatch.build]
 artifacts = ["muxtools/_version.py"]
@@ -68,7 +71,7 @@ artifacts = ["muxtools/_version.py"]
 [tool.hatch.version]
 source = "versioningit"
 default-version = "0.0.0+unknown"
-next-version = "smallest"
+next-version = "smallest-release"
 write = { file = "muxtools/_version.py", template = "__version__ = \"{normalized_version}\"\n__version_tuple__ = {version_tuple}" }
 
 [tool.hatch.version.format]
@@ -79,7 +82,7 @@ distance-dirty = "{next_version}.dev{distance}+{vcs}{rev}.dirty"
 [tool.ruff]
 line-length = 150
 indent-width = 4
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["F", "E", "RUF012"]
@@ -94,9 +97,12 @@ skip-magic-trailing-comma = false
 line-ending = "auto"
 docstring-code-format = false
 
-[tool.mypy]
-local_partial_types = true
-allow_redefinition_new = true
+[tool.pyrefly]
+preset = "default"
+search-path = ["tests"]
+
+[tool.pyrefly.errors]
+redefinition = "ignore"
 
 [tool.pytest.ini_options]
 testpaths = [

@@ -53,7 +53,7 @@ class qALAC(Encoder):
         args = [qaac, "-A", "--no-optimize", "--threading"] + self.get_custom_args()
         args.extend(["-o", str(output), str(source.file.resolve()) if isinstance(source, AudioFile) else "-"])
 
-        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source.stdout
+        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source
 
         if isinstance(source, AudioFile):
             config = ProgressBarConfig("Encoding...")
@@ -91,7 +91,7 @@ class TTA(LosslessEncoder):
         output = make_output(fileIn.file, "tta", "encoded", self.output)
         tags = dict[str, str](ENCODER="ffmpeg -c:a tta")
 
-        args = [get_executable("ffmpeg"), "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "tta"]
+        args = [get_executable("ffmpeg"), "-y", "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "tta"]
         args.extend(get_preprocess_args(fileIn, self.preprocess, fileIn.get_trackinfo(), self) + self.get_custom_args())
         args.append(str(output))
 
@@ -181,7 +181,7 @@ class LossyWav(Encoder):
         output = ensure_valid_in(fileIn, False, self.preprocess, valid_type=ValidInputType.W64, caller=self)
 
         args = [
-            get_executable("lossyWAV", False),
+            get_executable("lossyWAV"),
             str(output.file),
             "--quality",
             self.quality.name.lower(),

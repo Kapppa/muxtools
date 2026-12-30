@@ -1,0 +1,16 @@
+[muxtools]
+show_name = "Nice Series"
+clean_work_dirs = false
+out_dir = "premux"
+out_name = "$show$ - $ep$ (premux)"
+mkv_title_naming = "$show$ - $ep$"
+debug = true
+error_on_danger = false
+
+arbitrary_value = "woah"
+
+# Pinned versions are used for the tests, both in CI and locally
+[muxtools.binaries]
+prefer = "local"
+strict = true
+packages = ["mkvtoolnix==102.0", "opus-tools==0.2-libopus-1.6.1+1", "flac==1.5.0.post2", "ffmpeg==9.0.2-r2", "sox-ng==14.8.1.post1"]

@@ -53,7 +53,7 @@ class FLAC(LosslessEncoder):
             args.append("--verify")
 
         if self.threads or self.threads is None:
-            if not version or re.search(r"1\.[2|3|4]\.\d+?", version):
+            if not version or re.search(r"1\.[234]\.\d+?", version):
                 warn("Using outdated FLAC encoder that does not support threading!", self)
             else:
                 if self.threads is None:
@@ -133,7 +133,7 @@ class FF_FLAC(LosslessEncoder):
 
     def _base_command(self, fileIn: AudioFile, compression: int = 0) -> list[str]:
         # fmt: off
-        args = [get_executable("ffmpeg"), "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "flac", "-compression_level", str(compression)]
+        args = [get_executable("ffmpeg"), "-y", "-hide_banner", "-i", str(fileIn.file.resolve()), "-map", "0:a:0", "-c:a", "flac", "-compression_level", str(compression)]
         minfo = fileIn.get_trackinfo()
         args.extend(get_preprocess_args(fileIn, self.preprocess, minfo, self) + self.get_custom_args())
         return args
@@ -161,8 +161,9 @@ class FF_FLAC(LosslessEncoder):
     def get_pipe(self, fileIn: AudioFile) -> subprocess.Popen:
         debug("Piping audio for input to other encoder using ffmpeg...", self)
         args = self._base_command(fileIn, 0)
+        args[2:2] = ["-nostats", "-loglevel", "error"]
         args.extend(["-f", "flac", "-"])
-        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=False)
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False)
         return p
 
 
@@ -212,7 +213,7 @@ class Opus(Encoder):
         args.append(str(source.file.resolve()) if isinstance(source, AudioFile) else "-")
         args.append(str(output))
 
-        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source.stdout
+        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source
 
         if isinstance(source, AudioFile):
             config = ProgressBarConfig("Encoding...")
@@ -260,7 +261,7 @@ class qAAC(Encoder):
         args.extend(self.get_custom_args())
         args.extend(["-o", str(output), str(source.file.resolve()) if isinstance(source, AudioFile) else "-"])
 
-        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source.stdout
+        stdin = subprocess.DEVNULL if isinstance(source, AudioFile) else source
 
         if isinstance(source, AudioFile):
             config = ProgressBarConfig("Encoding...")
@@ -306,7 +307,7 @@ class FDK_AAC(Encoder):
             fileIn = AudioFile.from_file(fileIn, self)
         output = make_output(fileIn.file, "m4a", "fdkaac", self.output)
         if not has_libFDK():
-            exe = get_executable("fdkaac", False, False)
+            exe = get_executable("fdkaac", can_error=False)
             if not exe:
                 raise error(
                     "Your installation of ffmpeg wasn't compiled with libFDK."
@@ -319,7 +320,7 @@ class FDK_AAC(Encoder):
             exe = get_executable("ffmpeg") if not self.use_binary else get_executable("fdkaac")
 
         if os.name == "nt":
-            warn("It is strongly recommended to use qAAC on windows. See docs.", self, 1)
+            warn("It is strongly recommended to use qAAC on windows. See docs.", self)
         info(f"Encoding '{fileIn.file.stem}' to AAC using libFDK...", self)
 
         tags = dict[str, str]()
@@ -333,7 +334,7 @@ class FDK_AAC(Encoder):
             args.extend(self.get_custom_args() + ["-o", str(output), str(source.file)])
         else:
             tags.update(ENCODER="ffmpeg -c:a libfdk_aac")
-            args = [exe, "-hide_banner", "-i", str(fileIn.file), "-map", "0:a:0", "-c:a", "libfdk_aac", "-cutoff", str(self.cutoff)]
+            args = [exe, "-y", "-hide_banner", "-i", str(fileIn.file), "-map", "0:a:0", "-c:a", "libfdk_aac", "-cutoff", str(self.cutoff)]
             if self.bitrate_mode > 0:
                 args.extend(["-vbr", str(self.bitrate_mode)])
             else:

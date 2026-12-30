@@ -15,7 +15,6 @@ __all__ = [
     "get_workdir",
     "get_temp_workdir",
     "is_debug",
-    "download_allowed",
     "run_commandline",
     "get_binary_version",
     "version_settings_dict",
@@ -60,13 +59,11 @@ def is_debug() -> bool:
     return get_setup_attr("debug", True)
 
 
-def download_allowed() -> bool:
-    return get_setup_attr("allow_binary_download", False)
-
-
 def communicate_stdout(command: str | list[str], shell: bool = False, **kwargs) -> tuple[int, str]:
     if os.name != "nt" and isinstance(command, str):
         shell = True
+    kwargs.setdefault("stdin", subprocess.DEVNULL)
+    kwargs.setdefault("errors", "ignore")
     p = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, text=True, shell=shell, encoding="utf-8", **kwargs
     )

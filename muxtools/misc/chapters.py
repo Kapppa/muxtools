@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import timedelta
 from fractions import Fraction
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 from video_timestamps import TimeType, ABCTimestamps
 import re
 
 from ..subtitle.sub import SubFile
+from ..subtitle.basesub import _Line
 from ..utils.log import error, info, warn, debug
 from ..utils.glob import GlobSearch
 from ..utils.download import get_executable
@@ -15,7 +16,7 @@ from ..utils.types import Chapter, LooseChapter, PathLike, TimeSourceT, TimeScal
 from ..utils.parsing import parse_ogm, parse_xml
 from ..utils.files import clean_temp_files, ensure_path_exists, ensure_path
 from ..utils.env import get_temp_workdir, get_workdir, run_commandline, get_setup_attr
-from ..utils.convert import format_timedelta, resolve_timesource_and_scale
+from ..utils.convert import format_timedelta, resolve_timesource_and_scale, timedelta_to_frame
 
 __all__ = ["Chapters"]
 
@@ -70,10 +71,10 @@ class Chapters:
         if trim_start > 0:
             chapters: list[Chapter] = []
             for time_value, name in self.chapters:
-                if self.timestamps.time_to_frame(int(time_value.total_seconds() * 1000), TimeType.START, 3) == 0:
+                if timedelta_to_frame(self.timestamps, time_value, TimeType.START) == 0:
                     chapters.append((time_value, name))
                     continue
-                if self.timestamps.time_to_frame(int(time_value.total_seconds() * 1000), TimeType.START, 3) - trim_start < 0:
+                if timedelta_to_frame(self.timestamps, time_value, TimeType.START) - trim_start < 0:
                     continue
                 trim_start_ms = self.timestamps.frame_to_time(trim_start, TimeType.START, 3)
                 time_value = time_value - timedelta(milliseconds=trim_start_ms)
@@ -88,7 +89,7 @@ class Chapters:
             if trim_end > 0:
                 chapters: list[Chapter] = []  # type: ignore[no-redef]
                 for chapter in self.chapters:
-                    if self.timestamps.time_to_frame(int(chapter[0].total_seconds() * 1000), TimeType.START, 3) < trim_end:
+                    if timedelta_to_frame(self.timestamps, chapter[0], TimeType.START) < trim_end:
                         chapters.append(chapter)
                 self.chapters = chapters
 
@@ -115,7 +116,7 @@ class Chapters:
         self.chapters = chapters
         return self
 
-    def add(self: ChaptersSelf, chapters: Chapter | list[Chapter], index: int = 0) -> ChaptersSelf:
+    def add(self: ChaptersSelf, chapters: LooseChapter | list[LooseChapter] | list[Chapter], index: int = 0) -> ChaptersSelf:
         """
         Adds a chapter at the specified index
         """
@@ -124,15 +125,14 @@ class Chapters:
         else:
             chapters = chapters
 
-        converted = []
+        converted: list[Chapter] = []
         for ch in chapters:
-            if isinstance(ch[0], int):
-                current = list(ch)
-                ms = self.timestamps.frame_to_time(current[0], TimeType.START, 3)
-                current[0] = timedelta(milliseconds=ms)
-                converted.append(tuple(current))
+            time_value, name = ch
+            if isinstance(time_value, int):
+                ms = self.timestamps.frame_to_time(time_value, TimeType.START, 3)
+                converted.append((timedelta(milliseconds=ms), name))
             else:
-                converted.append(ch)
+                converted.append(cast(Chapter, ch))
 
         for ch in converted:
             self.chapters.insert(index, ch)
@@ -147,7 +147,7 @@ class Chapters:
         :param shift_amount:    Frames to shift by
         """
         time, name = self.chapters[chapter]
-        ch_frame = self.timestamps.time_to_frame(int(time.total_seconds() * 1000), TimeType.START, 3) + shift_amount
+        ch_frame = timedelta_to_frame(self.timestamps, time, TimeType.START) + shift_amount
         if ch_frame > 0:
             ms = self.timestamps.frame_to_time(ch_frame, TimeType.START, 3)
             time = timedelta(milliseconds=ms)
@@ -170,7 +170,7 @@ class Chapters:
         """
         info("Chapters:")
         for time, name in self.chapters:
-            frame = self.timestamps.time_to_frame(int(time.total_seconds() * 1000), TimeType.START, 3)
+            frame = timedelta_to_frame(self.timestamps, time, TimeType.START)
             print(f"{name}: {format_timedelta(time)} | {frame}")
         print("", end="\n")
         return self
@@ -189,7 +189,7 @@ class Chapters:
             out_file = out / "chapters.txt"
         else:
             out_file = out
-        with open(out_file, "w", encoding="UTF-8") as f:
+        with open(out_file, "w", encoding="utf_8_sig") as f:
             chapters = [
                 "CHAPTER{num:02d}={time}\nCHAPTER{num:02d}NAME={name}\n".format(
                     num=i + 1,
@@ -249,7 +249,7 @@ class Chapters:
                 if match:
                     chapters.append((line.start, match.group(1)))
                 elif isinstance(line, Comment) and line.text:
-                    chapters.append((line.start, str(line.text).strip()))
+                    chapters.append((cast(_Line, line).start, str(line.text).strip()))
                 else:
                     warn(f"Chapter {(len(chapters) + 1):02.0f} does not have a name!", caller)
                     chapters.append((line.start, ""))
